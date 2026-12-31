@@ -1,18 +1,76 @@
 #!/data/data/com.termux/files/usr/bin/bash
-PORT=1080
+PORT="${S25_PORT:-1080}"
+METRICS_PORT="${S25_METRICS_PORT:-1081}"
 SESSION="s25_proxy"
+
+detect_hotspot_ips() {
+  {
+    ip -4 -o addr show 2>/dev/null | awk '
+      $2 ~ /^(ap_br_|swlan|wlan|ap|rndis|usb)/ {
+        split($4, a, "/");
+        if (a[1] ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/) {
+          print $2 " -> " a[1]
+        }
+      }
+    '
+    ifconfig 2>/dev/null | awk '
+      /^(ap_br_|swlan|wlan|ap|rndis|usb)/ { sub(/:$/, "", $1); iface=$1 }
+      /inet (10\.|192\.168\.|172\.)/ {
+        for (i=1; i<=NF; i++) {
+          if ($(i-1) == "inet" && $i ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/) {
+            print iface " -> " $i
+          }
+        }
+      }
+    '
+  } | sort -u
+}
+
+socks5d_pid() {
+  pgrep -f '(^|/)s25-socks5d([[:space:]]|$)' 2>/dev/null | head -n1
+}
+
+microsocks_pid() {
+  pgrep -f '(^|/)microsocks([[:space:]]|$)' 2>/dev/null | head -n1
+}
+
+is_running() {
+  [ -n "$(socks5d_pid)" ] || [ -n "$(microsocks_pid)" ]
+}
+
+active_pid() {
+  local p
+  p="$(socks5d_pid)"
+  [ -n "$p" ] && { echo "$p"; return; }
+  microsocks_pid
+}
+
+active_engine() {
+  if [ -n "$(socks5d_pid)" ]; then
+    echo "s25-socks5d (TCP CONNECT + UDP ASSOCIATE 10800-10999)"
+  elif [ -n "$(microsocks_pid)" ]; then
+    echo "microsocks (TCP-only fallback)"
+  else
+    echo "none"
+  fi
+}
 
 case "${1:-start}" in
   _loop)
-    ulimit -n "$(ulimit -Hn)" 2>/dev/null || ulimit -n 16384 2>/dev/null
+    ulimit -n "$(ulimit -Hn)" 2>/dev/null || ulimit -n 32768 2>/dev/null
+    termux-wake-lock 2>/dev/null || true
     while true; do
-      microsocks -i 0.0.0.0 -p "$PORT"
+      if [ -x "$PREFIX/bin/s25-socks5d" ]; then
+        "$PREFIX/bin/s25-socks5d" -listen "0.0.0.0:$PORT" -metrics "127.0.0.1:$METRICS_PORT"
+      else
+        microsocks -i 0.0.0.0 -p "$PORT"
+      fi
       sleep 1
     done
     ;;
   start)
-    termux-wake-lock 2>/dev/null
-    if ! pgrep -x microsocks >/dev/null; then
+    termux-wake-lock 2>/dev/null || true
+    if ! is_running; then
       tmux kill-session -t "$SESSION" 2>/dev/null || true
       tmux new-session -d -s "$SESSION" "$PREFIX/bin/s25-tunnel _loop"
       sleep 1
@@ -21,9 +79,10 @@ case "${1:-start}" in
     ;;
   stop)
     tmux kill-session -t "$SESSION" 2>/dev/null || true
-    pkill -x microsocks 2>/dev/null || true
+    pkill -f '(^|/)s25-socks5d([[:space:]]|$)' 2>/dev/null || true
+    pkill -f '(^|/)microsocks([[:space:]]|$)' 2>/dev/null || true
     termux-wake-unlock 2>/dev/null || true
-    echo "[-] Tunnel stopped."
+    echo "[-] S25 Tunnel stopped and WakeLock released."
     ;;
   restart)
     "$PREFIX/bin/s25-tunnel" stop
@@ -32,24 +91,58 @@ case "${1:-start}" in
     ;;
   status)
     echo "========================================================"
-    if pgrep -x microsocks >/dev/null; then
-      PID=$(pgrep -x microsocks | head -n1)
-      FDS=$(awk '/Max open files/{print $4}' /proc/$PID/limits 2>/dev/null)
+    if is_running; then
+      PID=$(active_pid)
+      FDS=$(awk '/Max open files/{print $4}' "/proc/$PID/limits" 2>/dev/null)
       echo " [+] STATE    : RUNNING (PID: $PID | Max FDs: ${FDS:-32768})"
+      echo " [+] ENGINE   : $(active_engine)"
       echo " [+] BINDING  : 0.0.0.0:$PORT (All USB & Wi-Fi Interfaces)"
       echo " [+] USB ADB  : 127.0.0.1:$PORT"
-      echo " [+] WIFI LAN : ACTIVE on Hotspot Gateway:$PORT"
+      HOTSPOT_IPS=$(detect_hotspot_ips)
+      if [ -n "$HOTSPOT_IPS" ]; then
+        while IFS= read -r line; do
+          echo " [+] WIFI/USB : $line:$PORT"
+        done <<< "$HOTSPOT_IPS"
+      else
+        echo " [*] WIFI/USB : Hotspot/RNDIS currently idle (USB ADB ready)"
+      fi
+      STATS=$(curl -s --max-time 1 "http://127.0.0.1:$METRICS_PORT/status" 2>/dev/null || true)
+      if [ -n "$STATS" ]; then
+        SUMMARY=$(printf '%s' "$STATS" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print(f"TCP active={d.get(\"tcp_active\",0)} (total={d.get(\"tcp_total\",0)}) | UDP assoc={d.get(\"udp_active\",0)} pkts={d.get(\"udp_packets\",0)} | TX={d.get(\"bytes_tx\",0)//1024}KB RX={d.get(\"bytes_rx\",0)//1024}KB")
+except Exception:
+    pass
+' 2>/dev/null || true)
+        [ -n "$SUMMARY" ] && echo " [+] METRICS  : $SUMMARY"
+      fi
     else
       echo " [-] STATE    : STOPPED"
     fi
     echo "========================================================"
     ;;
+  pair)
+    GW_IP=$(detect_hotspot_ips | head -n1 | awk '{print $NF}')
+    GW_IP="${GW_IP:-127.0.0.1}"
+    echo "socks5://${GW_IP}:${PORT}"
+    ;;
   test)
-    echo "[*] Testing SOCKS5 egress via rmnet_data0..."
-    IP=$(curl -s4 --connect-timeout 8 --socks5-hostname 127.0.0.1:$PORT "https://api.ipify.org")
-    [ -n "$IP" ] && echo "[+] SUCCESS! Public Cellular IP: $IP" || echo "[!] FAILED: Verify Mobile Data is active."
+    echo "[*] Testing SOCKS5 TCP egress via primary cellular bearer..."
+    IP=$(curl -s4 --connect-timeout 8 --socks5-hostname "127.0.0.1:$PORT" "https://api.ipify.org")
+    if [ -n "$IP" ]; then
+      echo "[+] SUCCESS! Public Cellular IP: $IP"
+    else
+      echo "[!] FAILED: Verify Mobile Data is active."
+      exit 1
+    fi
     ;;
   attach)
     tmux attach -t "$SESSION"
+    ;;
+  *)
+    echo "Usage: s25-tunnel {start|stop|restart|status|test|pair|attach}"
+    exit 1
     ;;
 esac

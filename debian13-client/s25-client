@@ -1,17 +1,111 @@
 #!/usr/bin/env bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 TUN="tun0"
-PORT="1080"
+PORT="${S25_PORT:-1080}"
 STATE="/run/s25-client.state"
+LOCK="/run/s25-client.lock"
+RESOLV_BAK="/run/s25-resolv.conf.bak"
 LOG="/tmp/tun2socks.log"
+CONF="/etc/default/s25-client"
 S="https:"
 H="http:"
 
+[ -f "$CONF" ] && source "$CONF"
+PERSIST_KILLSWITCH="${PERSIST_KILLSWITCH:-0}"
+
 [ "$EUID" -ne 0 ] && exec sudo "$0" "$@"
 
+# Serialize concurrent NetworkManager (up + dhcp4-change) & CLI invocations via flock
+if [ "${1:-auto}" != "status" ] && [ "${1:-auto}" != "test" ] && [ -z "${S25_FLOCKED:-}" ]; then
+  export S25_FLOCKED=1
+  exec flock -w 20 "$LOCK" "$0" "$@"
+fi
+
+unlock_and_restore_dns() {
+  chattr -i /etc/resolv.conf 2>/dev/null || true
+  if [ -f "$RESOLV_BAK" ]; then
+    cp -f "$RESOLV_BAK" /etc/resolv.conf 2>/dev/null || true
+    rm -f "$RESOLV_BAK"
+  fi
+}
+
+lock_tcp_dns() {
+  # Prevent Tailscale MagicDNS from overwriting /etc/resolv.conf with UDP 100.100.100.100 / IPv6
+  if command -v tailscale >/dev/null 2>&1 && systemctl is-active --quiet tailscaled.service 2>/dev/null; then
+    tailscale set --accept-dns=false 2>/dev/null || true
+  fi
+
+  chattr -i /etc/resolv.conf 2>/dev/null || true
+  if [ ! -f "$RESOLV_BAK" ] && [ -f /etc/resolv.conf ] && ! grep -q "Locked by s25-client" /etc/resolv.conf 2>/dev/null; then
+    cp -f /etc/resolv.conf "$RESOLV_BAK" 2>/dev/null || true
+  fi
+  printf "# Locked by s25-client (TCP dnscrypt-proxy + .ts.net split forward)\nnameserver 127.0.0.1\n" > /etc/resolv.conf
+  chattr +i /etc/resolv.conf 2>/dev/null || true
+
+  if systemctl list-unit-files dnscrypt-proxy.service >/dev/null 2>&1; then
+    systemctl restart dnscrypt-proxy.service 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      ss -tuln 2>/dev/null | grep -q "127.0.0.1:53" && break
+      sleep 0.4
+    done
+  fi
+}
+
+apply_killswitch() {
+  local mode="$1"
+  local gw="$2"
+  local dev="$3"
+
+  nft delete table inet s25_quic_block 2>/dev/null || true
+  nft delete table inet s25_killswitch 2>/dev/null || true
+
+  if [ "$mode" = "WIFI" ] || [ "$mode" = "RNDIS" ]; then
+    nft -f - <<NFT_EOF
+table inet s25_killswitch {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    oifname "tailscale0" accept
+    oifname "$TUN" udp dport 443 reject
+    oifname "$TUN" accept
+    # Allow DHCP renewal on hotspot/RNDIS interface
+    oifname "$dev" udp dport { 67, 68 } accept
+    # Block plain DNS leaks to Android hotspot dnsmasq
+    oifname "$dev" ip daddr $gw tcp dport 53 reject
+    oifname "$dev" ip daddr $gw udp dport 53 reject
+    # Allow strictly local traffic terminating on the S25 handset itself:
+    # SOCKS5 TCP ($PORT), SOCKS5 UDP ASSOCIATE (10800-10999), direct LAN Tailscale WireGuard UDP, and direct LAN SSH/ICMP
+    oifname "$dev" ip daddr $gw accept
+    # Hard kill-switch: reject all non-gateway IPv4 & all IPv6 packets on $dev (zero carrier DUN tethering bytes)
+    oifname "$dev" reject
+  }
+}
+NFT_EOF
+  else
+    nft -f - <<NFT_EOF
+table inet s25_killswitch {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    oifname "tailscale0" accept
+    oifname "$TUN" udp dport 443 reject
+    oifname "$TUN" accept
+  }
+}
+NFT_EOF
+  fi
+}
+
 cleanup() {
+  local keep_ks="${1:-0}"
   pkill -x tun2socks 2>/dev/null || true
   pkill -f "s25-keepalive" 2>/dev/null || true
   nft delete table inet s25_quic_block 2>/dev/null || true
+  if [ "$keep_ks" != "1" ] && [ "$PERSIST_KILLSWITCH" != "1" ]; then
+    nft delete table inet s25_killswitch 2>/dev/null || true
+  fi
+
   if ip link show "$TUN" >/dev/null 2>&1; then
     ip route del 0.0.0.0/1 dev "$TUN" 2>/dev/null || true
     ip route del 128.0.0.0/1 dev "$TUN" 2>/dev/null || true
@@ -20,99 +114,188 @@ cleanup() {
   fi
   if [ -f "$STATE" ]; then
     source "$STATE"
-    [ -n "$GW" ] && [ -n "$DEV" ] && ip route del "$GW/32" dev "$DEV" 2>/dev/null || true
+    if [ -n "${GW:-}" ] && [ -n "${DEV:-}" ]; then
+      ip route del "$GW/32" dev "$DEV" 2>/dev/null || true
+      sysctl -w "net.ipv6.conf.$DEV.disable_ipv6=0" >/dev/null 2>&1 || true
+    fi
     rm -f "$STATE"
   fi
+  unlock_and_restore_dns
   sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1 || true
   sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
   adb forward --remove-all 2>/dev/null || true
 }
 
+is_already_healthy() {
+  local want_mode="$1"
+  local want_gw="$2"
+  local want_dev="$3"
+  [ "${FORCE_RESTART:-0}" = "1" ] && return 1
+  [ -f "$STATE" ] || return 1
+  pgrep -x tun2socks >/dev/null 2>&1 || return 1
+  ip link show "$TUN" >/dev/null 2>&1 || return 1
+  local MODE="" GW="" DEV=""
+  source "$STATE" 2>/dev/null || return 1
+  [ "$MODE" = "$want_mode" ] && [ "${GW:-}" = "$want_gw" ] && [ "${DEV:-}" = "$want_dev" ]
+}
+
 up_tun() {
-  local proxy="$1"
-  local iface_flag="$2"
+  local mode="$1"
+  local proxy="$2"
+  local gw="$3"
+  local dev="$4"
+
   systemctl stop zapret.service 2>/dev/null || true
   sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null
   sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null
+  [ -n "$dev" ] && sysctl -w "net.ipv6.conf.$dev.disable_ipv6=1" >/dev/null 2>&1 || true
   sysctl -w net.ipv4.tcp_mtu_probing=1 >/dev/null
   sysctl -w net.ipv4.tcp_keepalive_time=15 >/dev/null
-
-  nft add table inet s25_quic_block 2>/dev/null || true
-  nft add chain inet s25_quic_block output '{ type filter hook output priority 0; }' 2>/dev/null || true
-  nft add rule inet s25_quic_block output udp dport 443 reject 2>/dev/null || true
+  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+  sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
 
   ip tuntap add dev "$TUN" mode tun
   ip addr add 198.18.0.1/15 dev "$TUN"
   ip link set "$TUN" mtu 1280 up
-  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
-  sysctl -w net.ipv4.conf.$TUN.rp_filter=0 >/dev/null
+  sysctl -w "net.ipv4.conf.$TUN.rp_filter=0" >/dev/null
+
+  apply_killswitch "$mode" "$gw" "$dev"
 
   ulimit -n 32768 2>/dev/null || true
-  nohup tun2socks -d "$TUN" -p "socks5://${proxy}" $iface_flag --loglevel warn --tcp-auto-tuning > "$LOG" 2>&1 &
+  if [ -n "$dev" ]; then
+    nohup tun2socks -d "$TUN" -p "socks5://${proxy}" --interface "$dev" --loglevel warn --tcp-auto-tuning > "$LOG" 2>&1 &
+  else
+    nohup tun2socks -d "$TUN" -p "socks5://${proxy}" --loglevel warn --tcp-auto-tuning > "$LOG" 2>&1 &
+  fi
   sleep 1
 
   if ! pgrep -x tun2socks >/dev/null; then
     echo "[!] tun2socks failed. Log:" && cat "$LOG"
-    cleanup
+    cleanup 0
     exit 1
   fi
 
   ip route replace 0.0.0.0/1 dev "$TUN" metric 10
   ip route replace 128.0.0.0/1 dev "$TUN" metric 10
-  systemctl restart dnscrypt-proxy.service 2>/dev/null || true
+  lock_tcp_dns
+
+  # Trigger direct LAN WireGuard endpoint discovery with S25 if Tailscale is running
+  if command -v tailscale >/dev/null 2>&1 && systemctl is-active --quiet tailscaled.service 2>/dev/null; then
+    nohup tailscale ping -c 1 --timeout=2s 100.85.79.23 >/dev/null 2>&1 &
+  fi
 
   nohup bash -c "exec -a s25-keepalive bash -c 'while true; do curl -s4 --max-time 4 --socks5-hostname ${proxy} \"$H//connectivitycheck.gstatic.com/generate_204\" >/dev/null 2>&1; sleep 15; done'" >/dev/null 2>&1 &
 }
+
+start_gateway_mode() {
+  local mode="$1"
+  local pattern="$2"
+  local label="$3"
+
+  local R GW DEV
+  R=$(ip -4 route show default | grep -E "$pattern" | head -n1)
+  [ -z "$R" ] && [ "$mode" = "WIFI" ] && R=$(ip -4 route show default | grep -v "dev $TUN" | head -n1)
+  GW=$(echo "$R" | awk '{for(i=1;i<=NF;i++)if($i=="via")print $(i+1)}')
+  DEV=$(echo "$R" | awk '{for(i=1;i<=NF;i++)if($i=="dev")print $(i+1)}')
+
+  # If tunnel is already up and default route is split, fall back to saved state or dev route
+  if [ -z "$GW" ] && [ -f "$STATE" ]; then
+    source "$STATE" 2>/dev/null || true
+  fi
+  if [ -z "${GW:-}" ] || [ -z "${DEV:-}" ]; then
+    echo "[!] No $label Gateway found."
+    exit 1
+  fi
+
+  if is_already_healthy "$mode" "$GW" "$DEV"; then
+    echo "[+] S25 Tunnel already active on $GW:$PORT ($DEV) — skipping duplicate restart."
+    return 0
+  fi
+
+  cleanup 1
+  echo "[*] Starting S25 Tunnel [$label MODE]..."
+  echo "[+] Found S25 Gateway: $GW ($DEV)"
+  if ! curl -s4 --max-time 5 --socks5-hostname "$GW:$PORT" "$S//api.ipify.org" >/dev/null; then
+    echo "[!] Cannot reach $GW:$PORT. Verify 's25-tunnel start' is running in Termux!"
+    cleanup 0
+    exit 1
+  fi
+
+  ip route replace "$GW/32" dev "$DEV" metric 1
+  printf "MODE=%s\nGW=%s\nDEV=%s\n" "$mode" "$GW" "$DEV" > "$STATE"
+  up_tun "$mode" "$GW:$PORT" "$GW" "$DEV"
+  "$0" status
+}
+
 case "${1:-auto}" in
   usb)
-    cleanup
+    if is_already_healthy "USB" "127.0.0.1" "lo"; then
+      echo "[+] S25 Tunnel already active in USB ADB mode."
+      exit 0
+    fi
+    cleanup 0
     echo "[*] Starting S25 Tunnel [USB ADB MODE]..."
     adb start-server >/dev/null 2>&1
-    [ "$(adb get-state 2>/dev/null)" != "device" ] && echo "[!] No USB ADB device." && exit 1
-    adb forward tcp:$PORT tcp:$PORT
-    ! curl -s4 --max-time 5 --socks5-hostname 127.0.0.1:$PORT "$S//api.ipify.org" >/dev/null && echo "[!] Check Termux!" && exit 1
-    echo "MODE=USB" > "$STATE"
-    up_tun "127.0.0.1:$PORT" ""
+    if [ "$(adb get-state 2>/dev/null)" != "device" ]; then
+      echo "[!] No USB ADB device found."
+      exit 1
+    fi
+    adb forward "tcp:$PORT" "tcp:$PORT"
+    if ! curl -s4 --max-time 5 --socks5-hostname "127.0.0.1:$PORT" "$S//api.ipify.org" >/dev/null; then
+      echo "[!] Port $PORT unreachable over ADB. Run 's25-tunnel start' in Termux!"
+      cleanup 0
+      exit 1
+    fi
+    printf "MODE=USB\nGW=127.0.0.1\nDEV=lo\n" > "$STATE"
+    up_tun "USB" "127.0.0.1:$PORT" "127.0.0.1" ""
     "$0" status
+    ;;
+  rndis)
+    start_gateway_mode "RNDIS" "usb|rndis|enx" "USB RNDIS"
     ;;
   wifi)
-    cleanup
-    echo "[*] Starting S25 Tunnel [WI-FI HOTSPOT MODE]..."
-    R=$(ip -4 route show default | grep -E "wlan|wlp|wlx" | head -n1)
-    [ -z "$R" ] && R=$(ip -4 route show default | head -n1)
-    GW=$(echo "$R" | awk '{print $3}')
-    DEV=$(echo "$R" | awk '{for(i=1;i<=NF;i++)if($i=="dev")print $(i+1)}')
-    [ -z "$GW" ] && echo "[!] No Wi-Fi Gateway found." && exit 1
-    echo "[+] Found S25 Gateway: $GW ($DEV)"
-    ! curl -s4 --max-time 5 --socks5-hostname "$GW:$PORT" "$S//api.ipify.org" >/dev/null && echo "[!] Check Termux!" && exit 1
-    sysctl -w net.ipv6.conf.$DEV.disable_ipv6=1 >/dev/null 2>&1 || true
-    ip route replace "$GW/32" dev "$DEV" metric 1
-    printf "MODE=WIFI\nGW=%s\nDEV=%s\n" "$GW" "$DEV" > "$STATE"
-    up_tun "$GW:$PORT" "--interface $DEV"
-    "$0" status
+    start_gateway_mode "WIFI" "wlan|wlp|wlx" "WI-FI HOTSPOT"
+    ;;
+  restart)
+    export FORCE_RESTART=1
+    "$0" auto
     ;;
   auto|start)
-    adb start-server >/dev/null 2>&1
-    [ "$(adb get-state 2>/dev/null)" = "device" ] && "$0" usb || "$0" wifi
+    adb start-server >/dev/null 2>&1 || true
+    if [ "$(adb get-state 2>/dev/null)" = "device" ]; then
+      "$0" usb
+    elif ip -4 route show default | grep -qE "dev (usb|rndis|enx)"; then
+      "$0" rndis
+    else
+      "$0" wifi
+    fi
     ;;
   stop|down)
-    cleanup
+    cleanup 0
     systemctl start zapret.service 2>/dev/null || true
-    echo "[-] Tunnel stopped."
+    echo "[-] Tunnel stopped and normal host routing/DNS restored."
     ;;
   status|test)
     echo "========================================================"
     if pgrep -x tun2socks >/dev/null && ip link show "$TUN" >/dev/null 2>&1; then
       source "$STATE" 2>/dev/null || true
-      echo " [+] STATE   : ACTIVE (${MODE:-TUNNEL} | MTU 1280 | QUIC Blocked)"
-      [ "$MODE" = "WIFI" ] && echo " [+] GATEWAY : $GW:$PORT ($DEV)" || echo " [+] ENDPOINT: 127.0.0.1:$PORT (USB ADB)"
-      DNS=$(dig +short +time=2 +tries=1 google.com @127.0.0.1 | head -n1 || true)
-      echo " [+] DNS TCP : ${DNS:-FAILED}"
-      IP=$(curl -s4 --max-time 5 "$S//api.ipify.org" || echo "TIMEOUT")
-      echo " [+] EGRESS  : $IP (Unthrottled S25 Cellular)"
+      echo " [+] STATE     : ACTIVE (${MODE:-TUNNEL} | MTU 1280 | TCP+UDP SOCKS5 | QUIC Blocked)"
+      if [ "${MODE:-}" = "WIFI" ] || [ "${MODE:-}" = "RNDIS" ]; then
+        echo " [+] GATEWAY   : $GW:$PORT ($DEV)"
+      else
+        echo " [+] ENDPOINT  : 127.0.0.1:$PORT (USB ADB)"
+      fi
+      DNS=$(dig +short +time=3 +tries=1 google.com @127.0.0.1 2>/dev/null | head -n1 || true)
+      echo " [+] DNS (TCP) : ${DNS:-FAILED}"
+      IP=$(curl -s4 --max-time 6 "$S//api.ipify.org" || echo "TIMEOUT")
+      echo " [+] EGRESS IP : $IP (Unthrottled S25 Cellular)"
     else
-      echo " [-] STATE   : STOPPED (Direct Host Routing)"
+      echo " [-] STATE     : STOPPED (Direct Host Routing)"
     fi
     echo "========================================================"
+    ;;
+  *)
+    echo "Usage: s25-client {auto|wifi|usb|rndis|restart|stop|status|test}"
+    exit 1
     ;;
 esac

@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 IFACE="$1"
 ACTION="$2"
+LOCK="/run/s25-auto.lock"
 
-if [ "$IFACE" = "wlp2s0" ] && { [ "$ACTION" = "up" ] || [ "$ACTION" = "dhcp4-change" ]; }; then
-  GW=$(ip -4 route show dev wlp2s0 | awk '/default/ {print $3}' | head -n1)
-  if [[ "$GW" =~ ^10\. ]]; then
-    logger -t s25-auto "Detected S25 Hotspot ($GW) on $IFACE. Launching s25-client wifi..."
-    /usr/local/bin/s25-client wifi >/tmp/s25-auto.log 2>&1 &
-  fi
-fi
-
-if [ "$IFACE" = "wlp2s0" ] && [ "$ACTION" = "down" ]; then
-  /usr/local/bin/s25-client stop >/tmp/s25-auto.log 2>&1 &
+# Match Wi-Fi (wlan*/wlp*/wlx*) and USB RNDIS (usb*/rndis*/enx*) interfaces
+if [[ "$IFACE" =~ ^(wlan|wlp|wlx|usb|rndis|enx) ]]; then
+  case "$ACTION" in
+    up|dhcp4-change)
+      GW=$(ip -4 route show dev "$IFACE" | awk '/default/ {print $3}' | head -n1)
+      if [[ "$GW" =~ ^10\. ]] || [[ "$IFACE" =~ ^(usb|rndis|enx) && -n "$GW" ]]; then
+        logger -t s25-auto "Detected S25 Gateway ($GW) on $IFACE ($ACTION). Launching serialized s25-client..."
+        nohup flock -w 20 "$LOCK" /usr/local/bin/s25-client auto >>/tmp/s25-auto.log 2>&1 &
+      fi
+      ;;
+    down)
+      if [ -f /run/s25-client.state ] && grep -q "DEV=$IFACE" /run/s25-client.state 2>/dev/null; then
+        logger -t s25-auto "Interface $IFACE down. Stopping s25-client..."
+        nohup flock -w 20 "$LOCK" /usr/local/bin/s25-client stop >>/tmp/s25-auto.log 2>&1 &
+      fi
+      ;;
+  esac
 fi
